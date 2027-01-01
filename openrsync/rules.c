@@ -348,8 +348,12 @@ parse_pattern(struct rule *r, char *pattern)
 			nseg++;
 	r->numseg = nseg;
 
-	/* check if this pattern only matches against the basename */
-	if (nseg == 1 && !r->anchored && !r->leadingdir)
+	/*
+	 * Check if this pattern only matches against the basename.  A "**" can
+	 * match a slash, so those always see the full path.
+	 */
+	if (nseg == 1 && !r->anchored && !r->leadingdir &&
+	    strstr(pattern, "**") == NULL)
 		r->fileonly = 1;
 
 	if (strpbrk(pattern, "*?[") == NULL) {
@@ -1147,7 +1151,7 @@ rules_base(const char *root)
 		}
 
 		rule_base_cwdend = NULL;
-		return;
+		goto terminate;
 	}
 
 	if (rule_base_cwdend == NULL) {
@@ -1165,19 +1169,76 @@ rules_base(const char *root)
 	if (strcmp(root, ".") == 0)
 		return;
 
-	slen = strlen(root);
-
 	if (strlcat(rule_base, root, sizeof(rule_base)) >= sizeof(rule_base)) {
 		errno = ENAMETOOLONG;
 		err(ERR_FILEGEN, "strlcat");
 	}
 
+terminate:
 	/* Guarantee / termination */
+	slen = strlen(root);
 	if (root[slen - 1] != '/' &&
 	    strlcat(rule_base, "/", sizeof(rule_base)) >= sizeof(rule_base)) {
 		errno = ENAMETOOLONG;
 		err(ERR_FILEGEN, "strlcat");
 	}
+}
+
+/*
+ * Match a wildcard pattern against `path`.  Like rsync, an unanchored leading
+ * "**" + "/" also matches at the very start of the path, so that e.g.
+ * "**" + "/foo" covers a top-level "foo".
+ */
+static bool
+rule_rmatch(const struct rule *r, const char *path)
+{
+	const char *pattern = r->pattern;
+
+	if (rmatch(pattern, path, r->leadingdir) == 0)
+		return true;
+	if (r->anchored || strncmp(pattern, "**", 2) != 0)
+		return false;
+	pattern += strspn(pattern, "*");
+	return *pattern == '/' &&
+	    rmatch(pattern + 1, path, r->leadingdir) == 0;
+}
+
+/*
+ * Match a "dir" + "/" + "***" rule: dir itself and everything below it.  A file
+ * can only match through one of its parents.
+ */
+static bool
+rule_leadingdir_matches(const struct rule *r, const char *path, bool isdir)
+{
+	char dir[PATH_MAX];
+	const char *p;
+	char *slash;
+	size_t plen = strlen(r->pattern);
+
+	while (*path == '/')
+		path++;
+	strlcpy(dir, path, sizeof(dir));
+
+	/* Try the path (if it is a directory), then each of its parents. */
+	for (;;) {
+		if (isdir) {
+			/* At the start or, if unanchored, after any slash. */
+			for (p = dir; p != NULL; p++) {
+				if (r->nowild ? strcmp(p, r->pattern) == 0 :
+				    rule_rmatch(r, p))
+					return true;
+				if (r->anchored || (p = strchr(p, '/')) == NULL)
+					break;
+			}
+		}
+		if ((slash = strrchr(dir, '/')) == NULL)
+			break;
+		*slash = '\0';
+		isdir = true;
+	}
+
+	/* Only an unanchored "**" also covers files at the top level. */
+	return !r->anchored && plen > 1 && strspn(r->pattern, "*") == plen;
 }
 
 static int
@@ -1202,28 +1263,21 @@ rule_match_action_xfer(struct rule *r, const char *path,
 		if (ctx->abspath[0] == '\0')
 			rule_abspath(path, ctx->abspath, sizeof(ctx->abspath));
 
-		path = ctx->abspath;
+		path = ctx->abspath + 1;	/* patterns have no leading '/' */
+	}
+
+	if (r->leadingdir) {
+		bool negate = (r->modifiers & MOD_NEGATE) != 0;
+
+		if (rule_leadingdir_matches(r, path, ctx->isdir) != negate)
+			return rule_matched(r);
+		return 0;
 	}
 
 	if (r->nowild) {
 		/* fileonly and anchored are mutually exclusive */
 		if (r->fileonly) {
 			if (rule_pattern_matched(r, ctx->basename))
-				return rule_matched(r);
-		} else if (r->leadingdir) {
-			size_t plen = strlen(r->pattern);
-
-			p = strstr(path, r->pattern);
-
-			/*
-			 * Match from start or dir boundary and also
-			 * match to end or to dir boundary.  If we were
-			 * anchored, then the start must be at the start.
-			 */
-			if (r->anchored && p != path)
-				return 0;
-			if (p != NULL && (p == path || p[-1] == '/') &&
-			    (p[plen] == '\0' || p[plen] == '/'))
 				return rule_matched(r);
 		} else if (r->anchored) {
 			/*
@@ -1244,40 +1298,6 @@ rule_match_action_xfer(struct rule *r, const char *path,
 					return rule_matched(r);
 			}
 		}
-	} else if (r->leadingdir && !r->anchored) {
-		/*
-		 * For ***, we'll start at numsegs + 1 elements from the end
-		 * and continue until we've failed to match the whole string.
-		 *
-		 * Anchored *** is handled below instead, since we'll just do
-		 * a standard full path match.
-		 */
-		short nseg = r->numseg - 1;
-
-		p = &path[strlen(path)];
-		do {
-			p--;
-			if (*p == '/' || p == path) {
-				const char *search = p;
-
-				if (nseg > 0) {
-					nseg--;
-					continue;
-				}
-
-				/*
-				 * Once we've hit the number of segments we
-				 * need, we can start matching against all other
-				 * delimiters we hit.
-				 */
-				if (*search == '/')
-					search++;
-				if (rmatch(r->pattern, search, 1) != 0)
-					continue;
-
-				return rule_matched(r);
-			}
-		} while (p != path);
 	} else {
 		if (r->fileonly) {
 			p = ctx->basename;
@@ -1307,8 +1327,16 @@ rule_match_action_xfer(struct rule *r, const char *path,
 			bool matched, negate;
 
 			negate = (r->modifiers & MOD_NEGATE) != 0;
-			matched =  rmatch(r->pattern, p,
-			    r->leadingdir) == 0;
+			matched = rule_rmatch(r, p);
+
+			/*
+			 * An unanchored pattern with a "**" may start at any
+			 * directory boundary.
+			 */
+			if (r->numseg == -1 && !r->anchored) {
+				while (!matched && (p = strchr(p, '/')) != NULL)
+					matched = rule_rmatch(r, ++p);
+			}
 			if (matched != negate)
 				return rule_matched(r);
 		}
