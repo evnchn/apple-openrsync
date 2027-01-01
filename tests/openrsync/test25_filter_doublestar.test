@@ -1,0 +1,76 @@
+#! /bin/sh
+
+# Patterns with a "**" or a trailing "/***" must match at any depth, and a
+# leading "**/" must match at the top of the transfer as well.
+
+. ${tstdir-.}/lib.sh
+. ${tstdir-.}/conf.sh
+
+rm -rf dir1 dir2 dir3
+
+mktree()
+{
+	mkdir -p "$1/sub/data" "$1/data" "$1/mydata/data"
+	touch "$1/keep" "$1/sub/keep" "$1/.env" "$1/sub/.env"
+	touch "$1/data/db" "$1/sub/data/db" "$1/mydata/data/db"
+}
+
+check()
+{
+	rm -rf dir3
+	rsync -a "$1" -- dir1/ dir3
+	compare_trees dir2 dir3
+}
+
+mktree dir1
+
+# Leading "**/" covers the top level, too.
+mktree dir2
+rm dir2/.env dir2/sub/.env
+check --exclude='**/.env'
+
+# An unanchored "dir/**" drops the contents at every level.
+rm -rf dir2
+mktree dir2
+rm dir2/data/db dir2/sub/data/db dir2/mydata/data/db
+check --exclude='data/**'
+
+# "dir/***" drops the directory as well, even if an earlier path component
+# merely ends in the same name.
+rm -rf dir2
+mktree dir2
+rm -r dir2/data dir2/sub/data dir2/mydata/data
+check --exclude='data/***'
+
+# ... but not a plain file with that name.
+rm -rf dir1 dir2
+mkdir dir1 dir2
+touch dir1/data dir2/data
+check --exclude='data/***'
+
+# The same rules protect files on the receiving side from deletion.
+rm -rf dir1 dir2 dir3
+mkdir dir1
+touch dir1/keep
+mktree dir2
+rm dir2/sub/keep
+mktree dir3
+rsync -a --delete --exclude='**/.env' --exclude='data/**' -- dir1/ dir3
+compare_trees dir2 dir3
+
+# A negated "dir/***" keeps the whole tree below dir, however deep.
+rm -rf dir1 dir2 dir3
+mkdir -p dir1/data/a/b dir2/data/a/b
+touch dir1/data/a/b/db dir2/data/a/b/db dir1/keep
+check --filter='-! dat*/***'
+
+# Absolute rules see the full path, on the receiving side as well.
+rm -rf dir1 dir2 dir3
+mkdir dir1
+mktree dir2
+rm dir2/keep dir2/sub/keep dir2/.env dir2/sub/.env dir2/sub/data/db \
+    dir2/mydata/data/db
+rmdir dir2/sub/data dir2/sub dir2/mydata/data dir2/mydata
+mktree dir3
+rsync -a --delete --filter="-/ $(pwd -P)/dir3/data/***" -- dir1/ dir3
+compare_trees dir2 dir3

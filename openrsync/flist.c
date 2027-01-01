@@ -2730,6 +2730,8 @@ flist_gen_dels(struct sess *sess, const char *root, struct flist **fl,
 	if (cargvs == 0)
 		return 1;
 
+	rules_base(root);
+
 	if ((cargv = calloc(cargvs + 1, sizeof(char *))) == NULL) {
 		ERR("calloc");
 		return 0;
